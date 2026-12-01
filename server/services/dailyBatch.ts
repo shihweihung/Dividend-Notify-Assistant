@@ -1,3 +1,4 @@
+import { slimSnapshotStock } from "../lib/snapshotSlim";
 import admin from "firebase-admin";
 import moment from "moment-timezone";
 import { ctx } from "../context";
@@ -168,12 +169,7 @@ export async function runDailyBatchCore() {
           const stockValue = price * shares;
           totalStocksValue += stockValue;
 
-          stocksList.push({
-            symbol,
-            shares,
-            currentPrice: price,
-            ...stockData
-          });
+          stocksList.push(slimSnapshotStock({ ...stockData, symbol, shares, currentPrice: price }, todayStr));
 
           // Cost Drop Alert (跌破成本 15% 警示與重設)
           const cost = stockData.cost !== undefined && stockData.cost !== null ? Number(stockData.cost) : 0;
@@ -215,6 +211,7 @@ export async function runDailyBatchCore() {
           stocks: stocksList,
           cash: cash,
           totalValue: totalValue,
+          slim: true,
           createdAt: admin.firestore.FieldValue.serverTimestamp()
         });
 
@@ -234,6 +231,15 @@ export async function runDailyBatchCore() {
 
     for (const b of snapshotBatches) {
       await b.commit();
+    }
+
+    // Step 4a: 把舊的大快照分批瘦身（每位使用者每天最多 40 份，避免一次讀太多超過免費額度）
+    for (const userDoc of usersSnap.docs) {
+      try {
+        await slimOldSnapshots(userDoc.id, todayStr, 40);
+      } catch (slimErr: any) {
+        console.warn(`[Snapshot Slim] user ${userDoc.id} failed:`, slimErr?.message || slimErr);
+      }
     }
 
     // Step 4b: Take snapshots of portfolio values for standalone telegram_chats
@@ -280,7 +286,7 @@ export async function runDailyBatchCore() {
           const cash = chatData.cash !== undefined ? Number(chatData.cash) : 0;
           currentTgSnapshotBatch.set(snapshotRef, {
             date: todayStr,
-            stocks: stocks,
+            stocks: stocks.map((st: any) => slimSnapshotStock(st, todayStr)),
             cash: cash,
             createdAt: admin.firestore.FieldValue.serverTimestamp()
           });
@@ -328,3 +334,29 @@ export async function runDailyBatchCore() {
 }
 
 // 排程已改由 Cloud Scheduler 透過 POST /api/cron/daily-batch 觸發
+
+
+/** 依日期順序把尚未瘦身的快照改寫成只含必要欄位；進度存在 users/{uid}.snapshotsSlimmedThrough */
+async function slimOldSnapshots(userId: string, todayStr: string, maxDocs: number) {
+  const userRef = ctx.adminDb.collection("users").doc(userId);
+  const userSnap = await userRef.get();
+  const cursor: string = userSnap.exists ? (userSnap.data()?.snapshotsSlimmedThrough || "") : "";
+  if (cursor >= todayStr) return;
+  const docs = await userRef.collection("snapshots").where("date", ">", cursor).orderBy("date").limit(maxDocs).get();
+  if (docs.empty) {
+    await userRef.set({ snapshotsSlimmedThrough: todayStr }, { merge: true });
+    return;
+  }
+  const batch = ctx.adminDb.batch();
+  let last = cursor;
+  for (const d of docs.docs) {
+    const data = d.data() || {};
+    last = data.date || d.id;
+    if (data.slim) continue;
+    const stocks = Array.isArray(data.stocks) ? data.stocks.map((st: any) => slimSnapshotStock(st, data.date || d.id)) : [];
+    batch.set(d.ref, { stocks, slim: true }, { merge: true });
+  }
+  batch.set(userRef, { snapshotsSlimmedThrough: docs.size < maxDocs ? todayStr : last }, { merge: true });
+  await batch.commit();
+  console.log(`[Snapshot Slim] user ${userId}: processed ${docs.size} snapshots through ${last}`);
+}
