@@ -86,9 +86,18 @@ async function getActivePollingBotTokens(): Promise<string[]> {
   return Array.from(tokens);
 }
 
+/**
+ * Polling 只在明確設定 TELEGRAM_POLLING=true 時才啟動（本機測試用）。
+ *
+ * 2026-12-01 事故：AI Studio 的開發伺服器（NODE_ENV 不是 production）會自動跑這個迴圈，
+ * 每 2 秒讀一次整個 telegram_chats 集合（每份文件都帶完整持股，很大），
+ * 一天就把 Firestore 免費讀取額度用光，網頁和 Telegram 都無法讀資料；
+ * 而且它會在開機時刪掉正式站的 webhook、搶走正式站的訊息。
+ * 正式站一律用 webhook，不需要 polling。
+ */
 export async function startTelegramPolling() {
-  if (process.env.NODE_ENV === "production") {
-    console.log("🚀 [Telegram Bot] Production environment detected (NODE_ENV=production). Background Polling (getUpdates) is completely disabled to protect Webhook mode and prevent dual-instance double-replies.");
+  if (process.env.TELEGRAM_POLLING !== "true") {
+    console.log("[Telegram Bot] Polling disabled (set TELEGRAM_POLLING=true to enable for local testing). Webhook mode is used.");
     return;
   }
 
@@ -114,8 +123,15 @@ export async function startTelegramPolling() {
     }
   }
 
+  let cachedTokens = tokens;
+  let tokensFetchedAt = Date.now();
   const pollingEngineLoop = async () => {
-    const activeTokens = await getActivePollingBotTokens();
+    // 每 10 分鐘才重讀一次 bot token，不要每圈都讀 Firestore
+    if (Date.now() - tokensFetchedAt > 10 * 60 * 1000) {
+      cachedTokens = await getActivePollingBotTokens();
+      tokensFetchedAt = Date.now();
+    }
+    const activeTokens = cachedTokens;
     for (const token of activeTokens) {
       await pollBotUpdates(token);
     }

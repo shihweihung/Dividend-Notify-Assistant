@@ -95,6 +95,13 @@
 - 因此 `syncStatus !== 'synced'` 時不可做任何寫入(今日快照、去重、送 Telegram bot 的持股),以免把快取的舊股數寫回雲端
 - server 對回應做 gzip,`/assets` 帶 hash 的檔案快取一年;index.html 不快取
 
+## Firestore 讀取額度(免費層，額度用完不能加錢，只能等台北時間下午 4 點重置)
+- 2026-12-01 額度用光：AI Studio 開發伺服器跑 Telegram polling,每 2 秒讀一次整個 telegram_chats。
+  polling 現在只有 `TELEGRAM_POLLING=true` 才會啟動(`tests/serverGuards.spec.ts` 會檢查),正式站只用 webhook
+- 免費層是以「讀取單位」計算，文件越大越貴：快照只存 `slimSnapshotStock` 的欄位,不可再把整份持股塞進快照;
+  舊快照由 daily-batch 每天分批瘦身(`snapshotsSlimmedThrough`)
+- 不要寫「每隔幾秒讀整個集合」的迴圈;要輪詢請把結果快取在記憶體
+
 ## 使用情境(做取捨時的依據)
 - 使用者只有本人與少數家人,不需要為大量使用者設計
 - 優先順序:股息股數正確 > 花費最低 > 使用方便 > 效能
